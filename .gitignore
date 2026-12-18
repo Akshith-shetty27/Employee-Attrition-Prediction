@@ -22,3 +22,6 @@ models/*.joblib
 
 # Streamlit local secrets
 .streamlit/secrets.toml
+
+# Dataset: downloaded separately (see README, section 5)
+data/*.csv
