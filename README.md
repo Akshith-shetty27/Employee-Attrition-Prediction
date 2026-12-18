@@ -325,7 +325,7 @@ predicting the average for everyone (0.134). After calibration the Brier score i
 Requires Python 3.13 (other recent 3.x versions will likely work but are untested).
 
 ```bash
-git clone https://github.com/<your-username>/Employee-Attrition-Prediction.git
+git clone https://github.com/Akshith-shetty27/Employee-Attrition-Prediction.git
 cd Employee-Attrition-Prediction
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
