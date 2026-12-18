@@ -15,5 +15,10 @@ __pycache__/
 .vscode/
 .idea/
 
+# Candidate models are rebuilt by `python -m src.train_model`;
+# only the deployed model is kept in git so the app runs right after cloning.
+models/*.joblib
+!models/best_model.joblib
+
 # Streamlit local secrets
 .streamlit/secrets.toml
