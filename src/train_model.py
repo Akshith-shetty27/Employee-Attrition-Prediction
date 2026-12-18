@@ -27,6 +27,7 @@ import numpy as np
 import sklearn
 from imblearn.over_sampling import SMOTE
 from imblearn.pipeline import Pipeline
+from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -277,7 +278,8 @@ def train_all():
 
             # Brier score before calibration, for the before/after comparison
             raw_prob = oof_probabilities(search.best_estimator_, X_train, y_train)
-            model = calibrate(search.best_estimator_)
+            # clone() = same settings, unfitted; avoids storing a second fitted copy
+            model = calibrate(clone(search.best_estimator_))
             threshold_info = tune_threshold(
                 oof_probabilities(model, X_train, y_train), X_train, y_train
             )
@@ -310,6 +312,7 @@ def train_all():
         "decision_threshold": summary["app"][selected]["threshold"],
         "cv_folds": CV_FOLDS,
         "train_rows": int(len(y_train)),
+        "train_attrition_rate": round(float(y_train.mean()), 4),
         "random_state": RANDOM_STATE,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sklearn_version": sklearn.__version__,
