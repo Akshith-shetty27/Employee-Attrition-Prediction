@@ -3,13 +3,16 @@
 All decisions use the TRAINING set only (5-fold stratified cross-validation).
 The test set is untouched here; evaluate_model.py scores it once at the end.
 
-Three steps per model:
+Four steps per model:
   1. Hyperparameters + imbalance strategy (SMOTE vs class_weight="balanced")
      are chosen by GridSearchCV on ROC-AUC: how well the model RANKS leavers
      above stayers, independent of any cut-off.
-  2. The decision threshold is tuned on out-of-fold probabilities to maximise
-     F2, a score that weighs recall twice as much as precision.
-  3. The deployed app model is picked with the one-standard-error rule.
+  2. Probabilities are calibrated (Platt / sigmoid scaling). Class weighting
+     and SMOTE push raw scores upward; calibration maps them back to
+     realistic probabilities without changing the order of employees.
+  3. The decision threshold is tuned on out-of-fold calibrated probabilities
+     to maximise F2, a score that weighs recall twice as much as precision.
+  4. The deployed app model is picked with the one-standard-error rule.
 
 Run:
     python -m src.train_model
@@ -24,10 +27,12 @@ import numpy as np
 import sklearn
 from imblearn.over_sampling import SMOTE
 from imblearn.pipeline import Pipeline
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
+    brier_score_loss,
     f1_score,
     fbeta_score,
     precision_score,
@@ -52,6 +57,7 @@ logger = logging.getLogger(__name__)
 CV_FOLDS = 5
 TUNING_METRIC = "roc_auc"  # used to pick hyperparameters
 THRESHOLD_BETA = 2  # F2: recall counts twice as much as precision
+CALIBRATION_METHOD = "sigmoid"  # Platt scaling: 2 parameters, safe on small data
 CANDIDATE_THRESHOLDS = np.round(np.arange(0.05, 0.951, 0.01), 2)
 
 # Model type -> (estimator, hyperparameters to search).
@@ -149,20 +155,36 @@ def classification_scores(y_true, y_prob, threshold):
     }
 
 
-def tune_threshold(best_pipeline, X_train, y_train):
-    """Step 2: pick the probability cut-off that maximises F2.
+def calibrate(pipeline):
+    """Step 2: wrap a pipeline so its probabilities are calibrated.
 
-    cross_val_predict refits the pipeline on 4 folds and predicts the 5th, so
-    every training row gets a probability from a model that never saw it
-    ("out-of-fold"). Choosing the threshold on these is honest; choosing it
-    on the test set would not be.
+    The calibrator is learned from out-of-fold predictions on the training
+    set. ensemble=False keeps ONE pipeline (fitted on all training rows)
+    plus one sigmoid mapping, so the order of employees never changes.
     """
-    y_true = y_train.to_numpy()
-    oof_prob = cross_val_predict(
-        best_pipeline, X_train, y_train, cv=make_cv(),
-        method="predict_proba", n_jobs=-1,
+    return CalibratedClassifierCV(
+        pipeline, method=CALIBRATION_METHOD, cv=make_cv(), ensemble=False
+    )
+
+
+def oof_probabilities(model, X_train, y_train):
+    """Out-of-fold probabilities of leaving for every training row.
+
+    cross_val_predict refits the model on 4 folds and predicts the 5th, so
+    each row is scored by a model that never saw it.
+    """
+    return cross_val_predict(
+        model, X_train, y_train, cv=make_cv(), method="predict_proba", n_jobs=-1
     )[:, 1]
 
+
+def tune_threshold(oof_prob, X_train, y_train):
+    """Step 3: pick the probability cut-off that maximises F2.
+
+    Choosing the threshold on out-of-fold probabilities is honest; choosing
+    it on the test set would not be.
+    """
+    y_true = y_train.to_numpy()
     f2_by_threshold = [
         fbeta_score(y_true, (oof_prob >= t).astype(int), beta=THRESHOLD_BETA)
         for t in CANDIDATE_THRESHOLDS
@@ -191,6 +213,7 @@ def tune_threshold(best_pipeline, X_train, y_train):
         },
         "fold_f2_mean": round(float(np.mean(fold_f2)), 4),
         "fold_f2_std": round(float(np.std(fold_f2)), 4),
+        "oof_brier": round(float(brier_score_loss(y_true, oof_prob)), 4),
     }
 
 
@@ -251,13 +274,23 @@ def train_all():
 
         for model_name in MODEL_CANDIDATES:
             search = tune_hyperparameters(feature_set, model_name, X_train, y_train)
-            threshold_info = tune_threshold(search.best_estimator_, X_train, y_train)
+
+            # Brier score before calibration, for the before/after comparison
+            raw_prob = oof_probabilities(search.best_estimator_, X_train, y_train)
+            model = calibrate(search.best_estimator_)
+            threshold_info = tune_threshold(
+                oof_probabilities(model, X_train, y_train), X_train, y_train
+            )
+            model.fit(X_train, y_train)  # final fit on all training rows
 
             path = MODELS_DIR / f"{feature_set}_{model_name}.joblib"
-            joblib.dump(search.best_estimator_, path)
+            joblib.dump(model, path)
             summary[feature_set][model_name] = {
                 **summarise_search(search),
                 **threshold_info,
+                "oof_brier_uncalibrated": round(
+                    float(brier_score_loss(y_train, raw_prob)), 4
+                ),
                 "model_file": path.name,
             }
 
@@ -269,6 +302,8 @@ def train_all():
     metadata = {
         "selected_model": selected,
         "selection_rule": "one-standard-error rule on cross-validated F2",
+        "calibration": f"{CALIBRATION_METHOD} (Platt scaling), {CV_FOLDS}-fold, "
+        "ensemble=False",
         "selection_f2_cutoff": f2_cutoff,
         "feature_set": "app",
         "features": get_feature_list("app"),
@@ -311,12 +346,22 @@ def print_comparison(metadata):
                 f"precision {at_half['precision']:.3f}  f2 {at_half['f2']:.3f}"
             )
 
+    print("\nProbability quality: out-of-fold Brier score (lower is better)")
+    for feature_set, models in metadata["cv_results"].items():
+        for name, result in models.items():
+            print(
+                f"  {feature_set:<10}{name:<21} before calibration "
+                f"{result['oof_brier_uncalibrated']:.3f}  "
+                f"after {result['oof_brier']:.3f}"
+            )
+
     print("\nHyperparameter search (ROC-AUC, mean over 5 folds)")
     for feature_set, models in metadata["cv_results"].items():
         for name, result in models.items():
             print(
                 f"  {feature_set:<10}{name:<21} cv {result['cv_roc_auc']:.3f}"
-                f"+/-{result['cv_roc_auc_std']:.3f}  train {result['train_roc_auc']:.3f}"
+                f"+/-{result['cv_roc_auc_std']:.3f}"
+                f"  train {result['train_roc_auc']:.3f}"
                 f"  {result['imbalance_strategy']:<22} {result['best_params']}"
             )
             print(f"  {'':<31} best by strategy: {result['cv_roc_auc_by_strategy']}")
